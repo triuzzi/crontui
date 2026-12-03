@@ -40,7 +40,19 @@ and enabled/disabled state live in your crontab; the prompt and settings live in
 
 ### One-time auth setup
 
-Unattended runs authenticate with a long-lived OAuth token (so they don't depend on the macOS keychain,
+The default auth mode is `llms`: Claude Code talks to an Anthropic-compatible LLM proxy using a
+client key, so unattended runs don't touch the macOS keychain or an Anthropic subscription:
+
+```bash
+crontui auth --llms-key '<your-key>' --base-url 'https://llm-proxy.example.com'
+# stored as LLMS_API_KEY + LLMS_BASE_URL in ~/.crontui/env (chmod 600)
+```
+
+The proxy needs a model id it knows; leave the task `model` empty to use
+`anthropic/claude-sonnet-4-6`, or set `ANTHROPIC_MODEL` / `--model <id>`. Tasks created with
+`--auth llms` run `claude --bare`.
+
+Alternatively, authenticate with a long-lived OAuth token (so they don't depend on the macOS keychain,
 which can hang with no TTY):
 
 ```bash

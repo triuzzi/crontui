@@ -30,12 +30,25 @@ ENV_FILE = CRONTUI_DIR / "env"
 # Non-interactive-safe modes first: bypassPermissions assumes "yes", dontAsk assumes "no"
 # unless allow-listed. acceptEdits/default/auto can block on a prompt with no TTY — avoid for cron.
 PERMISSION_MODES = ["bypassPermissions", "dontAsk", "acceptEdits", "plan", "default", "auto"]
-AUTH_MODES = ["oauth", "api_key", "keychain"]
+AUTH_MODES = ["llms", "oauth", "api_key", "keychain"]
 DEFAULT_TIMEOUT_SEC = 1800
 OAUTH_TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
 
-# Cron's PATH is minimal; these are where Homebrew / user installs put `claude` (and `node`).
-_PATH_HINTS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+# An Anthropic-compatible LLM proxy: Claude Code can talk to it directly. The
+# key and base URL live in ~/.crontui/env (never in a task file). The key is sent
+# as x-api-key, and the proxy needs an explicit model id it knows (see its
+# /v1/models). Any proxy with an Anthropic Messages API works; set both vars.
+LLMS_BASE_URL_VAR = "LLMS_BASE_URL"
+LLMS_API_KEY_VAR = "LLMS_API_KEY"
+DEFAULT_LLMS_MODEL = "anthropic/claude-sonnet-4-6"
+
+# Cron's PATH is minimal; these are where Homebrew / user installs / mise put `claude` (and `node`).
+_PATH_HINTS = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    str(Path.home() / ".local" / "bin"),
+    str(Path.home() / ".local" / "share" / "mise" / "shims"),
+]
 
 _EXEC_RE = re.compile(r"(?:-m\s+crontui|(?:^|/)crontui)\s+exec\s+([A-Za-z0-9._-]+)")
 
@@ -56,7 +69,7 @@ class TaskConfig:
     max_budget_usd: float | None = None
     timeout_sec: int = DEFAULT_TIMEOUT_SEC
     output_format: str = "text"
-    auth: str = "oauth"
+    auth: str = "llms"
     extra_args: list[str] = field(default_factory=list)
     created_at: str = ""
 
@@ -156,6 +169,21 @@ def write_oauth_token(token: str, path: Path = ENV_FILE) -> None:
     path.chmod(0o600)
 
 
+def write_llms_credentials(api_key: str, base_url: str, path: Path = ENV_FILE) -> None:
+    api_key = api_key.strip()
+    base_url = base_url.strip()
+    if not api_key:
+        raise ValueError("Empty LLMs API key.")
+    if not base_url:
+        raise ValueError("Empty LLMs base URL.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_env_file(path)
+    existing[LLMS_API_KEY_VAR] = api_key
+    existing[LLMS_BASE_URL_VAR] = base_url
+    path.write_text("\n".join(f"{k}={v}" for k, v in existing.items()) + "\n")
+    path.chmod(0o600)
+
+
 def _augmented_path(base: str | None) -> str:
     parts = base.split(os.pathsep) if base else []
     for hint in _PATH_HINTS:
@@ -178,9 +206,26 @@ def build_env(cfg: TaskConfig) -> tuple[dict[str, str], str | None]:
     env.setdefault("HOME", str(Path.home()))
     env["PATH"] = _augmented_path(env.get("PATH"))
 
-    if cfg.auth == "oauth":
+    if cfg.auth == "llms":
+        # Point Claude Code at an Anthropic-compatible LLM proxy. ANTHROPIC_API_KEY is
+        # sent as x-api-key; the OAuth token and bearer token must not leak in.
+        api_key = env.get(LLMS_API_KEY_VAR) or env.get("ANTHROPIC_API_KEY")
+        base_url = env.get(LLMS_BASE_URL_VAR)
+        if not api_key or not base_url:
+            return env, (
+                f"Missing {LLMS_API_KEY_VAR} and/or {LLMS_BASE_URL_VAR}. Store them with "
+                "`crontui auth --llms-key <key> --base-url <url>` (or put both in ~/.crontui/env)."
+            )
+        env["ANTHROPIC_BASE_URL"] = base_url
+        env["ANTHROPIC_API_KEY"] = api_key
+        env.pop("ANTHROPIC_AUTH_TOKEN", None)
+        env.pop(OAUTH_TOKEN_VAR, None)
+        if not cfg.model and not env.get("ANTHROPIC_MODEL"):
+            env["ANTHROPIC_MODEL"] = DEFAULT_LLMS_MODEL
+    elif cfg.auth == "oauth":
         # The OAuth token sits below ANTHROPIC_API_KEY in precedence; drop the key so it is used.
         env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_BASE_URL", None)
         if not env.get(OAUTH_TOKEN_VAR):
             return env, (
                 f"Missing {OAUTH_TOKEN_VAR}. Run `claude setup-token`, then store it with `crontui auth` "
@@ -197,7 +242,7 @@ def build_env(cfg: TaskConfig) -> tuple[dict[str, str], str | None]:
 
 def build_claude_argv(claude_bin: str, cfg: TaskConfig, prompt: str) -> list[str]:
     argv = [claude_bin, "-p", prompt, "--permission-mode", cfg.permission_mode]
-    if cfg.auth == "api_key":
+    if cfg.auth in ("api_key", "llms"):
         argv.append("--bare")
     if cfg.model:
         argv += ["--model", cfg.model]
