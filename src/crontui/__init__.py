@@ -235,7 +235,7 @@ class HelpModal(ModalScreen[None]):
             yield Label(
                 "[bold]Ctrl+P[/]   Open the command palette — everything lives here:\n"
                 "           New Claude task · New script job · Run now · Edit ·\n"
-                "           View logs · Enable/Disable · Delete · Set up auth token\n"
+                "           View logs · Enable/Disable · Delete · Set up auth\n"
                 "           (type a job name to act on it directly)\n\n"
                 "[bold]↑ ↓ / j k[/] Move selection      [bold]Enter[/]  Edit selected\n"
                 "[bold]q[/]         Quit\n\n"
@@ -458,14 +458,16 @@ class AuthSetupScreen(Screen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="auth-box"):
-            yield Label("[bold]Set up Claude auth token[/]\n")
+            yield Label("[bold]Set up auth[/]\n")
             yield Label(
-                "Unattended cron runs authenticate with a long-lived OAuth token.\n\n"
-                "1. In a terminal run:  [b]claude setup-token[/]\n"
-                "2. Paste the token below (hidden), then Save.\n"
-                f"It is stored in {claude.ENV_FILE} (chmod 600)."
+                "Default auth mode [b]llms[/] sends Claude Code to an Anthropic-compatible\n"
+                "LLM proxy. Enter the proxy base URL and your client key below.\n"
+                "Alternatively store a long-lived OAuth token (run [b]claude setup-token[/]).\n"
+                f"Values are stored in {claude.ENV_FILE} (chmod 600)."
             )
-            yield Input(password=True, placeholder="CLAUDE_CODE_OAUTH_TOKEN", id="token")
+            yield Input(placeholder="LLMS_BASE_URL (e.g. https://llm-proxy.example.com)", id="llms-base")
+            yield Input(password=True, placeholder="LLMS_API_KEY", id="llms-key")
+            yield Input(password=True, placeholder="CLAUDE_CODE_OAUTH_TOKEN (optional)", id="token")
             yield Static("", id="auth-error")
             with Horizontal(id="auth-buttons"):
                 yield Button("Save", variant="success", id="save")
@@ -473,12 +475,20 @@ class AuthSetupScreen(Screen[bool]):
 
     @on(Button.Pressed, "#save")
     def _on_save(self) -> None:
+        llms_key = self.query_one("#llms-key", Input).value.strip()
+        llms_base = self.query_one("#llms-base", Input).value.strip()
         token = self.query_one("#token", Input).value.strip()
-        if not token:
-            self.query_one("#auth-error", Static).update("[b red]Token is required[/]")
+        if not llms_key and not token:
+            self.query_one("#auth-error", Static).update("[b red]Enter an LLMs API key or an OAuth token[/]")
             return
         try:
-            claude.write_oauth_token(token)
+            if llms_key:
+                if not llms_base:
+                    self.query_one("#auth-error", Static).update("[b red]Base URL is required for the LLM proxy[/]")
+                    return
+                claude.write_llms_credentials(llms_key, llms_base)
+            if token:
+                claude.write_oauth_token(token)
         except ValueError as exc:
             self.query_one("#auth-error", Static).update(f"[b red]{escape(str(exc))}[/]")
             return
@@ -710,7 +720,7 @@ class CrontuiApp(App):
         yield SystemCommand("New Claude task", "Create a periodic Claude (AI) task", self.action_add_claude)
         yield SystemCommand("New script job", "Create a shell-script cron job", self.action_add)
         yield SystemCommand(
-            "Set up Claude auth token", "Store CLAUDE_CODE_OAUTH_TOKEN for unattended runs", self.action_auth
+            "Set up auth", "Store the LLMs proxy key or a CLAUDE_CODE_OAUTH_TOKEN", self.action_auth
         )
         yield SystemCommand("Refresh", "Reload jobs from crontab", self.action_refresh)
         yield SystemCommand("Help", "Show crontui help", self.action_help)
@@ -1187,6 +1197,19 @@ def _cli_add_claude(args: object) -> None:
 
 
 def _cli_auth(args: object) -> None:
+    llms_key = getattr(args, "llms_key", "")
+    if llms_key:
+        base_url = (getattr(args, "base_url", "") or "").strip()
+        if not base_url:
+            print("Error: --base-url is required with --llms-key.")
+            raise SystemExit(1)
+        try:
+            claude.write_llms_credentials(llms_key, base_url)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            raise SystemExit(1) from None
+        print(f"Stored {claude.LLMS_API_KEY_VAR} and {claude.LLMS_BASE_URL_VAR} in {claude.ENV_FILE} (chmod 600).")
+        return
     token = args.token  # type: ignore[attr-defined]
     if not token:
         print("Paste your Claude OAuth token (from `claude setup-token`), then press Ctrl-D:")
@@ -1287,7 +1310,7 @@ def main() -> None:
     p_claude.add_argument(
         "--permission-mode", default="bypassPermissions", choices=claude.PERMISSION_MODES
     )
-    p_claude.add_argument("--auth", default="oauth", choices=claude.AUTH_MODES)
+    p_claude.add_argument("--auth", default="llms", choices=claude.AUTH_MODES)
     p_claude.add_argument("--timeout", type=int, default=claude.DEFAULT_TIMEOUT_SEC, help="Timeout (seconds)")
     p_claude.add_argument("--max-turns", type=int, default=None)
     p_claude.add_argument("--max-budget-usd", type=float, default=None)
@@ -1298,8 +1321,10 @@ def main() -> None:
     p_exec = sub.add_parser("exec", help="Run a Claude task now (invoked by cron)")
     p_exec.add_argument("slug", help="Task slug")
 
-    p_auth = sub.add_parser("auth", help="Store the Claude OAuth token for unattended runs")
-    p_auth.add_argument("--token", default="", help="Token value (otherwise read from stdin)")
+    p_auth = sub.add_parser("auth", help="Store the LLM proxy key or the Claude OAuth token for unattended runs")
+    p_auth.add_argument("--token", default="", help="Claude OAuth token (otherwise read from stdin)")
+    p_auth.add_argument("--llms-key", default="", help="LLM proxy client key (stored as LLMS_API_KEY)")
+    p_auth.add_argument("--base-url", default="", help="LLM proxy base URL (required with --llms-key)")
 
     args = parser.parse_args()
 
